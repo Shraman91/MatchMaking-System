@@ -1,36 +1,52 @@
-from fastapi.testclient import TestClient
-from main import app
-import time
-import uuid
+import pytest
+from pydantic import ValidationError
 
-client = TestClient(app)
+from models import Match, PartyJoin, QueuePlayer
 
-def test_join_queue():
-    player_id = str(uuid.uuid4())
-    payload = {
-        "id": player_id,
+
+def player(index=0, **changes):
+    return {
+        "id": f"player-{index}",
         "mmr": 1500,
         "region": "na-east",
         "latency": 50,
         "role": "Flex",
-        "party_id": None,
-        "behavior_score": 10000,
-        "queued_at": int(time.time())
-    }
-    
-    response = client.post("/queue/join", json=payload)
-    assert response.status_code == 200
-    assert response.json()["status"] == "success"
+        "behavior_score": 10_000,
+    } | changes
 
-def test_leave_queue():
-    player_id = str(uuid.uuid4())
-    # Note: query parameters for leave_queue
-    response = client.post(f"/queue/leave?player_id={player_id}&region=na-east")
-    assert response.status_code == 200
-    assert response.json()["status"] == "success"
 
-def test_get_match_status():
-    player_id = str(uuid.uuid4())
-    response = client.get(f"/match/status/{player_id}")
-    assert response.status_code == 200
-    assert response.json()["status"] == "pending"
+@pytest.mark.parametrize("changes", [
+    {"mmr": 2**31},
+    {"mmr": -1},
+    {"latency": 201},
+    {"behavior_score": 10_001},
+    {"id": "invalid/id"},
+])
+def test_queue_rejects_invalid_player_input(changes):
+    with pytest.raises(ValidationError):
+        QueuePlayer.model_validate(player() | changes)
+
+
+@pytest.mark.parametrize("second", [
+    player(),
+    player(1, region="eu-west"),
+    player(1, party_id="client-supplied"),
+    player(1, mmr=1801),
+])
+def test_party_validates_entire_roster(second):
+    with pytest.raises(ValidationError):
+        PartyJoin.model_validate({"players": [player(), second]})
+
+
+def test_matches_without_new_fields_remain_readable():
+    team = {"players": [player()], "avg_mmr": 1500}
+    match = Match.model_validate({
+        "id": "older-match",
+        "region": "na-east",
+        "team1": team,
+        "team2": team,
+        "quality_score": 95,
+        "created_at": 1,
+    })
+    assert match.quality_details is None
+    assert match.team1.players[0].assigned_role is None

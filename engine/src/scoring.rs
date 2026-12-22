@@ -1,102 +1,103 @@
-use crate::models::Team;
+use std::collections::HashMap;
 
-pub struct ScoringWeights {
-    pub mmr_weight: f64,
-    pub latency_weight: f64,
-    pub role_weight: f64,
-    pub behavior_weight: f64,
+use serde::{Deserialize, Serialize};
+
+use crate::models::{Role, Team};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityDetails {
+    pub team_mmr_gap: f64,
+    pub lobby_mmr_spread: u32,
+    pub average_latency_ms: f64,
+    pub maximum_latency_ms: u32,
+    pub role_mmr_gap: f64,
+    pub party_size_imbalance: u32,
+    pub average_behavior_score: f64,
+    pub longest_wait_seconds: u64,
 }
 
-impl Default for ScoringWeights {
-    fn default() -> Self {
+impl QualityDetails {
+    pub fn from_teams(team1: &Team, team2: &Team, now: u64) -> Self {
+        let players = || team1.players.iter().chain(&team2.players);
+        let count = (team1.players.len() + team2.players.len()).max(1) as f64;
+        let min_mmr = players().map(|p| p.mmr).min().unwrap_or(0);
+        let max_mmr = players().map(|p| p.mmr).max().unwrap_or(0);
+        let mean_mmr = |team: &Team| {
+            team.players.iter().map(|p| f64::from(p.mmr)).sum::<f64>()
+                / team.players.len().max(1) as f64
+        };
         Self {
-            mmr_weight: 1.0,
-            latency_weight: 0.5,
-            role_weight: 2.0,
-            behavior_weight: 1.0,
-        }
-    }
-}
-
-pub fn calculate_match_score(team1: &Team, team2: &Team, weights: &ScoringWeights) -> f64 {
-    // 1. MMR Difference
-    let mmr_diff = (team1.avg_mmr - team2.avg_mmr).abs() as f64;
-    
-    // 2. Latency (Average across all players in the match)
-    let total_latency: u32 = team1.players.iter().chain(team2.players.iter()).map(|p| p.latency).sum();
-    let num_players = (team1.players.len() + team2.players.len()) as f64;
-    let avg_latency = if num_players > 0.0 {
-        total_latency as f64 / num_players
-    } else {
-        0.0
-    };
-
-    // 3. Role Balance Penalty (Optional, for now just 0 if all constraints met, else penalty)
-    // Constraint validation handles strict role limits, but we could penalize non-ideal comps here.
-    let role_penalty = 0.0;
-
-    // 4. Behavior Score Penalty
-    // Assuming behavior score is out of 10,000 (Dota style)
-    let total_behavior: u32 = team1.players.iter().chain(team2.players.iter()).map(|p| p.behavior_score).sum();
-    let avg_behavior = if num_players > 0.0 {
-        total_behavior as f64 / num_players
-    } else {
-        10000.0
-    };
-    
-    // Lower score is better (it's a cost function)
-    let behavior_penalty = 10000.0 - avg_behavior;
-
-    let score = (weights.mmr_weight * mmr_diff)
-        + (weights.latency_weight * avg_latency)
-        + (weights.role_weight * role_penalty)
-        + (weights.behavior_weight * behavior_penalty);
-
-    score
-}
-
-// Higher quality is closer to 100.0
-pub fn calculate_match_quality(score: f64) -> f64 {
-    // Basic conversion from a cost function to a percentage.
-    // 0 cost = 100% quality.
-    let max_acceptable_cost = 500.0; 
-    let quality = 100.0 * (1.0 - (score / max_acceptable_cost));
-    quality.clamp(0.0, 100.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::Player;
-
-    fn create_dummy_player(mmr: i32, latency: u32, behavior_score: u32) -> Player {
-        Player {
-            id: "1".to_string(),
-            mmr,
-            region: "NA".to_string(),
-            latency,
-            role: None,
-            party_id: None,
-            behavior_score,
-            queued_at: 0,
+            team_mmr_gap: (mean_mmr(team1) - mean_mmr(team2)).abs(),
+            lobby_mmr_spread: max_mmr.abs_diff(min_mmr),
+            average_latency_ms: players().map(|p| f64::from(p.latency)).sum::<f64>() / count,
+            maximum_latency_ms: players().map(|p| p.latency).max().unwrap_or(0),
+            role_mmr_gap: role_gap(team1, team2),
+            party_size_imbalance: party_imbalance(team1, team2),
+            average_behavior_score: players()
+                .map(|p| f64::from(p.behavior_score.min(10_000)))
+                .sum::<f64>()
+                / count,
+            longest_wait_seconds: players()
+                .map(|p| now.saturating_sub(p.queued_at))
+                .max()
+                .unwrap_or(0),
         }
     }
 
-    #[test]
-    fn test_perfect_match() {
-        let p1 = create_dummy_player(1000, 20, 10000);
-        let p2 = create_dummy_player(1000, 20, 10000);
-        
-        let team1 = Team { players: vec![p1.clone()], avg_mmr: 1000 };
-        let team2 = Team { players: vec![p2.clone()], avg_mmr: 1000 };
-
-        let weights = ScoringWeights::default();
-        let score = calculate_match_score(&team1, &team2, &weights);
-        let quality = calculate_match_quality(score);
-
-        // Latency penalty = 0.5 * 20 = 10
-        // Score = 10
-        assert_eq!(score, 10.0);
-        assert!(quality > 90.0);
+    pub fn cost(&self) -> f64 {
+        self.team_mmr_gap
+            + 0.25 * f64::from(self.lobby_mmr_spread)
+            + 0.25 * (self.average_latency_ms + f64::from(self.maximum_latency_ms))
+            + 0.5 * self.role_mmr_gap
+            + 10.0 * f64::from(self.party_size_imbalance)
+            + (10_000.0 - self.average_behavior_score) / 100.0
     }
+
+    pub fn percentage(&self) -> f64 {
+        (100.0 * (1.0 - self.cost() / 500.0)).clamp(0.0, 100.0)
+    }
+}
+
+pub fn role_gap(team1: &Team, team2: &Team) -> f64 {
+    let mut total = 0.0;
+    for role in [Role::Tank, Role::Dps, Role::Support] {
+        let ratings = |team: &Team| {
+            let mut ratings: Vec<_> = team
+                .players
+                .iter()
+                .filter(|p| p.assigned_role == Some(role))
+                .map(|p| p.mmr)
+                .collect();
+            ratings.sort_unstable();
+            ratings
+        };
+        total += ratings(team1)
+            .into_iter()
+            .zip(ratings(team2))
+            .map(|(left, right)| f64::from(left.abs_diff(right)))
+            .sum::<f64>();
+    }
+    total / team1.players.len().max(1) as f64
+}
+
+fn party_imbalance(team1: &Team, team2: &Team) -> u32 {
+    let sizes = |team: &Team| {
+        let mut parties = HashMap::new();
+        for party in team.players.iter().filter_map(|p| p.party_id.as_deref()) {
+            *parties.entry(party).or_insert(0usize) += 1;
+        }
+        let mut slots = [0u32; 6];
+        for size in parties
+            .into_values()
+            .filter(|&size| (2..=5).contains(&size))
+        {
+            slots[size] += size as u32;
+        }
+        slots
+    };
+    sizes(team1)
+        .into_iter()
+        .zip(sizes(team2))
+        .map(|(left, right)| left.abs_diff(right))
+        .sum()
 }

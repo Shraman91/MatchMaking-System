@@ -1,21 +1,24 @@
 # Rust
 target/
-Cargo.lock
 
 # Python
 __pycache__/
 .pytest_cache/
 venv/
+.venv/
 *.pyc
 
 # Env & secrets
 .env
-.env.dev
-.env.example
+.env.*
+!.env.example
 serviceAccountsKey.json
 *.log
+
+# JavaScript
+node_modules/
+.next/
 
 # IDE
 .vscode/
 .idea/
-node_modules/

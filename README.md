@@ -1,183 +1,107 @@
 # Skill-Based Matchmaking System
 
-A high-performance, skill-based matchmaking system for competitive games, in the spirit of Valorant, CS and Dota. A **Rust engine** does the matching, a **Python FastAPI** service exposes the player-facing API, **Redis** holds queue state, and **Firebase** pushes real-time match notifications to clients.
+A 5v5 matchmaking backend with a Rust search worker, a FastAPI gateway, and Redis for queue and match state. It supports solo tickets, parties, optional role-locked teams, and live queue state over Server-Sent Events.
 
-The goal is fair, low-latency, role-balanced matches: players of similar skill, on good connections, with sensible team compositions, found quickly.
+## Run locally
 
-## Table of Contents
+Start Docker Desktop or Docker Engine and run the following command.
 
-- [Features](#features)
-- [Architecture](#architecture)
-- [How matching works](#how-matching-works)
-- [Project structure](#project-structure)
-- [Getting started](#getting-started)
-- [API reference](#api-reference)
-- [Testing](#testing)
-- [Roadmap](#roadmap)
+~~~sh
+docker compose up --build -d --wait
+~~~
 
-## Features
+Open [the interactive API docs](http://localhost:8000/docs). The default regions are `na-east` and `eu-west`. Set `REGIONS` in the shell environment or Compose's local `.env` to override them. Set `ROLE_QUEUE=true` to require one Tank, two DPS, and two Supports on each team. An unspecified role or `Flex` can fill an open slot. Give the API and all workers sharing the same Redis queues the same settings.
 
-- **Rust matching engine** — the hot path (bucketing, scoring, team formation) is written in Rust for speed and predictable latency.
-- **MMR bucket queues** — players are grouped by skill so candidate lookups stay cheap.
-- **Dynamic range expansion** — the acceptable MMR gap widens the longer a player waits, trading a little match quality for shorter queue times.
-- **Multi-factor scoring** — candidate matches are scored on MMR difference, latency, role balance and behavior score.
-- **Role-based team composition** — teams are built to satisfy team-size, role and region constraints.
-- **Region-aware queues** — players are matched within a region, with region locking so workers don't collide.
-- **Horizontally scalable** — Redis locks and atomic operations let multiple engine workers run side by side.
-- **FastAPI backend** — a small REST API for joining and leaving the queue and checking match status.
-- **Real-time notifications** — when a match forms, it is published through Redis pub/sub and relayed to Firebase so clients update instantly, without polling.
-- **Load-test harness** — pushes 10,000 mock players through the engine to measure throughput.
-- **Tested** — unit tests for the pure matching logic (Rust) and integration tests for the API (pytest).
+For local development, start Redis with `docker compose up -d --wait redis`, install `api/requirements.txt`, and run these commands in separate terminals from the repository root.
 
-## Architecture
+~~~sh
+python -m uvicorn main:app --app-dir api
+cargo run --manifest-path engine/Cargo.toml --bin engine
+~~~
 
-```
-┌──────────┐  POST /queue/join   ┌──────────────┐  push player   ┌─────────┐
-│  Client  │ ──────────────────► │   FastAPI    │ ─────────────► │  Redis  │
-│          │                     │   backend    │                │ (queues)│
-└────▲─────┘                     └──────────────┘                └────┬────┘
-     │                                                                │ poll + lock
-     │ real-time match event                                          ▼
-┌────┴─────┐   Firebase Admin    ┌──────────────┐  pub/sub match  ┌─────────┐
-│ Firebase │ ◄────────────────── │ match_listener│ ◄───────────── │  Rust   │
-│          │                     │   (relay)    │                 │ engine  │
-└──────────┘                     └──────────────┘                 └─────────┘
-```
-
-1. A client calls the API to **join the queue**; the backend writes the player into Redis.
-2. The **Rust engine** continuously pulls candidates per region, locks them, and forms matches.
-3. Formed matches are **published to Redis**.
-4. A **relay process** (`match_listener.py`) subscribes to those events and writes them to **Firebase**, which pushes the update to the client.
-
-## How matching works
-
-**1. Bucketing.** Waiting players are kept in MMR buckets so the engine only compares players who are plausibly compatible.
-
-**2. Range expansion.** Each player's acceptable MMR window grows with time in queue:
-
-| Time in queue | Search window |
+| Endpoint | Behavior |
 | --- | --- |
-| 0–5 s | Tight — highest-quality matches only |
-| 5–10 s | Widened |
-| 10 s+ | Widest — prioritizes finding a game |
+| `POST /queue/join` | Enter a solo ticket. The server sets the enqueue timestamp and preserves it on retries. |
+| `POST /queue/party` | Submit an entire party of two to five in one request with a `players` array. A retry with the same roster returns the same party ID. |
+| `POST /queue/leave?player_id=…&region=…` | Cancel a solo ticket or the member's entire party ticket. |
+| `GET /queue/status/{player_id}` | Return `idle`, `queued`, or `matched` and the relevant ticket or match details. |
+| `GET /queue/events/{player_id}` | Stream the initial state and changes as `queue-state` events. The stream checks Redis every second and sends heartbeats during inactivity. |
+| `GET /queue/regions` | Report queue depth, matches formed, and mean quality per region. |
+| `GET /match/{match_id}` | Return both rosters, assigned roles in role mode, and match quality details. |
+| `GET /match/status/{player_id}` | Existing polling endpoint for a pending or matched assignment. |
 
-**3. Scoring.** Each candidate group is scored across several factors:
+A solo ticket accepts this JSON body.
 
-- **MMR difference** — how evenly matched the players are
-- **Latency** — ping to the region/server
-- **Role balance** — whether each team can field a valid composition
-- **Behavior score** — keeps very poor-behavior players from being paired with everyone else
+~~~json
+{"id":"player-1","mmr":1500,"region":"na-east","latency":45,"role":"Flex","behavior_score":10000}
+~~~
 
-**4. Constraint validation and team formation.** Groups must satisfy team size, role composition and region constraints. Valid groups are split into balanced teams.
+After matching, pass `previous_match_id` as a query parameter for a solo ticket or in the party request body to enter the queue again with the identified assignment. A different current match produces HTTP 409. Match details and reverse indexes expire after one hour. Use `GET /queue/status/{player_id}` or the event stream for the current state. The optional Firebase relay also accepts `FIREBASE_KEY_PATH` and `FIREBASE_DB_URL` when running the API directly. It uses Redis Pub/Sub, which delivers live events to connected listeners.
 
-**5. Publish.** The final match is written to Redis and announced so the player and backend can react.
+## Matchmaking design
 
-To run several workers safely, the engine uses Redis locks and atomic operations so that two workers never claim the same player.
+```mermaid
+flowchart LR
+    Client -->|Join, cancel, status and events| API[FastAPI]
+    API -->|Queue tickets and status| Redis[(Redis)]
+    Redis -->|Regional queue snapshot| Worker[Rust worker]
+    Worker -->|Commit match and assignments| Redis
+```
+
+1. **Preserve queue order.** Each region tries its oldest eligible tickets first. A party is one unit for both candidate selection and team assignment.
+2. **Widen within explicit caps.** Each pair must fit the younger player's skill window, which starts at 75 MMR, expands by 15 per second, and caps at 300. Each player's ping budget starts at 100 ms and reaches 200 ms after 20 seconds. Teams can differ by at most 100 mean MMR.
+3. **Search and score.** The worker considers up to 14 candidate tickets per anchor and scores up to 24 feasible rosters. For each roster it checks whole-party team splits and available role assignments. The score combines average team MMR gap, lobby MMR spread, mean and peak latency, role MMR gap, party-size imbalance, and behavior scores. The returned percentage is a heuristic quality score.
+4. **Finalize atomically.** A single Redis script checks ticket versions and existing assignments, writes the match and reverse indexes, removes all selected queue rows, updates regional counters, and publishes the event. Competing workers can safely propose overlapping rosters.
+
+| Reference | Adaptation in this project |
+| --- | --- |
+| [Overwatch matchmaking deep dive](https://overwatch.blizzard.com/en-us/news/23896785/) | Compare opposing players within the same role, alongside average team MMR. |
+| [Apex Legends matchmaking update](https://www.ea.com/games/apex-legends/apex-legends/news/matchmaking-update-0924) | Place explicit bounds on lobby skill spread while balancing queue time. |
+| [Amazon GameLift FlexMatch](https://docs.aws.amazon.com/gameliftservers/latest/flexmatchguide/match-intro.html) | Queue parties as units and relax skill and latency rules gradually. |
+| [Open Match on GitHub](https://github.com/googleforgames/open-match) and its [Evaluator guide](https://open-match.dev/site/docs/guides/evaluator/) | Separate scoring potential matches from committing tickets and prevent overlapping assignments. |
+
+The service expects a trusted game backend to provide player IDs, ratings, latency, and behavior scores. This local setup uses one Redis primary. Workers read regional queues as snapshots and search a bounded shortlist, so throughput and match quality depend on queue size and composition. The project forms rosters and retains their assignments for polling. Session allocation, acceptance, and backfill are separate lifecycle work.
 
 ## Project structure
 
-```
-MatchMaking-System/
-├── api/                   # FastAPI backend (queue + match endpoints, Redis client, Firebase relay)
-├── engine/                # Rust matching engine (scoring, buckets, team formation, Redis I/O)
-├── docker-compose.yml     # Redis (with persistence and a healthcheck)
-├── pytest.ini             # pytest configuration
-└── implementation_plan.md # original design and phased build plan
-```
+| Path | Purpose |
+| --- | --- |
+| [`api/`](api/) | FastAPI queue and match endpoints, Redis client, and optional Firebase relay |
+| [`engine/`](engine/) | Rust matchmaking worker, scoring and team formation, and the load-test binary |
+| [`docker-compose.yml`](docker-compose.yml) | Local API, worker, and persistent Redis services |
+| [`implementation_plan.md`](implementation_plan.md) | Original project plan |
 
-## Getting started
+## Tests and benchmark
 
-### Prerequisites
+Run the unit suites from the repository root.
 
-- [Docker](https://docs.docker.com/get-docker/) and Docker Compose
-- [Rust](https://www.rust-lang.org/tools/install) (stable)
-- Python 3.10+
-- A [Firebase](https://console.firebase.google.com/) project with a service account (for real-time notifications)
+~~~sh
+cargo test --manifest-path engine/Cargo.toml --locked
+python -m pip install -r api/requirements.txt
+python -m pytest -q
+~~~
 
-### 1. Clone the repository
+Run the live tests on a dedicated local stack with two workers. The following PowerShell commands enable role checks for both Compose and pytest.
 
-```bash
-git clone https://github.com/Shraman91/MatchMaking-System.git
-cd MatchMaking-System
-```
+~~~powershell
+$env:ROLE_QUEUE = 'true'
+$env:MATCHMAKING_TEST_URL = 'http://127.0.0.1:8000'
+docker compose up --build --scale engine=2 -d --wait
+python -m pytest -q
+~~~
 
-### 2. Configure Firebase
+For the load demo, include `benchmark` in `REGIONS`, restart the worker through Compose, and run the load-test binary.
 
-Copy `serviceAccountsKey.example.json` to `serviceAccountsKey.json` and fill in your Firebase service-account credentials.
+~~~sh
+cargo run --release --manifest-path engine/Cargo.toml --bin load_test -- benchmark 1000 60
+~~~
 
-> ⚠️ Never commit `serviceAccountsKey.json`. Make sure it is listed in `.gitignore`.
+The benchmark uses synthetic tickets in a dedicated region. It reports completed assignments, match count, p50 and p95 observed assignment latency, and mean match quality. It writes directly to Redis and includes queue insertion, worker processing, and polling in the observed latency.
 
-### 3. Start Redis
-
-```bash
-docker-compose up -d
-```
-
-This starts Redis on port `6379` with append-only persistence.
-
-### 4. Run the API
-
-```bash
-cd api
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-
-The API is served at `http://127.0.0.1:8000`, with interactive docs at `http://127.0.0.1:8000/docs`.
-
-### 5. Run the engine
-
-In a new terminal:
-
-```bash
-cd engine
-cargo run --release
-```
-
-### 6. Try it out
-
-Join the queue with a few players and watch the engine logs form matches:
-
-```bash
-curl -X POST http://127.0.0.1:8000/queue/join \
-  -H "Content-Type: application/json" \
-  -d '{"player_id": "p1", "mmr": 1500, "region": "asia", "role": "duelist"}'
-```
-
-Then check status:
-
-```bash
-curl http://127.0.0.1:8000/match/status/p1
-```
-
-> The request body above is an example — use the fields defined by the `Player` model in `api/`.
-
-## API reference
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `POST` | `/queue/join` | Add a player to the matchmaking queue. |
-| `POST` | `/queue/leave` | Remove a player from the queue. |
-| `GET` | `/match/status/{player_id}` | Get a player's current queue/match status. |
-| `GET` | `/match/{match_id}` | Get the details of a formed match. |
-
-## Testing
-
-```bash
-# Rust engine — unit tests for scoring, bucket expansion and team formation
-cd engine
-cargo test
-
-# API — integration tests
-pytest
-```
+One local run with two debug workers and Redis in Docker assigned all 1,000 players to 100 matches. Observed assignment latency was 1.91 s at p50 and 3.48 s at p95. Mean heuristic match quality was 91.51%.
 
 ## Roadmap
 
-- [ ] Party support (party integrity and party-vs-party matching)
-- [ ] Smurf / skill-anomaly detection
-- [ ] Match quality score surfaced to players
-- [ ] Requeue logic for dodged or failed matches
-- [ ] Sharded regional queues for larger scale
-- [ ] Analytics dashboard
-- [ ] Frontend "Finding Game" experience with live queue timer
+- Match acceptance and automatic requeue when a player declines or times out
+- Skill anomaly detection and dedicated regional queue shards
+- An analytics dashboard and a player-facing queue screen with a live timer
